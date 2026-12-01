@@ -211,16 +211,16 @@ class PlayerState:
 class GameRoom:
     code: str
     host_id: int
-    chat_id: Optional[int] = None
+    chat_id: Optional[int] = None  # None = DM room, int = Telegram group
     players: Dict[int, PlayerState] = field(default_factory=dict)
-    preset: str = "Classic"
-    timer: int = 60
+    preset: str = "Classic"  # Classic / Chaos / Fast
+    timer: int = 60          # 30 / 60 / 90
     blind_mode: bool = False
     boosts_enabled: bool = True
     started: bool = False
-    phase: str = "lobby"
+    phase: str = "lobby"     # lobby / night / day
     day_num: int = 0
-    night_actions: Dict[int, tuple] = field(default_factory=dict)
+    night_actions: Dict[int, tuple] = field(default_factory=dict)  # actor_id -> (action_type, target_id)
     day_votes: Dict[int, Optional[int]] = field(default_factory=dict)
     match_log: List[str] = field(default_factory=list)
     task: Optional[asyncio.Task] = None
@@ -273,8 +273,10 @@ def lobby_kb(room: GameRoom, viewer_id: int) -> InlineKeyboardMarkup:
 # ==================== BROADCAST HELPER ====================
 async def broadcast(room: GameRoom, key: str, **kwargs):
     if room.chat_id:
+        # Group mode: send in group using host's language
         await bot.send_message(room.chat_id, t(room.host_id, key, **kwargs), parse_mode="HTML")
     else:
+        # Room code mode: send personalized message in EACH player's own language!
         for uid in room.players:
             try:
                 await bot.send_message(uid, t(uid, key, **kwargs), parse_mode="HTML")
@@ -381,6 +383,7 @@ async def cb_shop(call: CallbackQuery):
     field_name = "item_double_vote" if item == "dv" else "item_shield"
     update_user_field(uid, field_name, u[field_name] + 1)
     await call.answer(t(uid, "bought"), show_alert=True)
+    # Refresh profile
     call.data = "menu:profile"
     await cb_menu(call)
 
@@ -523,6 +526,7 @@ async def start_game(room: GameRoom):
 
 async def game_loop(room: GameRoom):
     while room.started:
+        # --- NIGHT PHASE ---
         room.day_num += 1
         room.phase = "night"
         room.night_actions.clear()
@@ -536,6 +540,7 @@ async def game_loop(room: GameRoom):
             await finish_game(room, winner)
             return
 
+        # --- DAY PHASE ---
         room.phase = "day"
         room.day_votes.clear()
         await broadcast(room, "day_start", day=room.day_num, events="\n".join(events) or "Без потерь.", timer=room.timer)
@@ -600,10 +605,11 @@ def resolve_night(room: GameRoom) -> List[str]:
     events = []
     blocked: Set[int] = set()
     healed: Set[int] = set()
-    guarded: Dict[int, int] = {}
+    guarded: Dict[int, int] = {}  # target_id -> bodyguard_id
     framed: Set[int] = set()
-    kills: List[tuple] = []
+    kills: List[tuple] = []  # (killer_role, target_id)
 
+    # AFK check for active night roles
     for p in room.players.values():
         if p.alive and p.role in {"mafia", "don", "commissar", "doctor", "maniac", "lover", "bodyguard"}:
             if p.user_id not in room.night_actions:
@@ -611,12 +617,14 @@ def resolve_night(room: GameRoom) -> List[str]:
             else:
                 p.afk_count = 0
 
+    # 1. Lover blocks first
     for actor_id, (act, target_id) in room.night_actions.items():
         actor = room.players[actor_id]
         if actor.role == "lover":
             blocked.add(target_id)
             room.match_log.append(f"Ночь {room.day_num}: Любовница заблокировала {room.players[target_id].name}")
 
+    # 2. Other actions
     for actor_id, (act, target_id) in room.night_actions.items():
         if actor_id in blocked:
             continue
@@ -643,6 +651,7 @@ def resolve_night(room: GameRoom) -> List[str]:
             room.match_log.append(f"Ночь {room.day_num}: Комиссар проверил {target.name} ({res})")
             asyncio.create_task(bot.send_message(actor_id, f"🔍 {target.name}: <b>{res}</b>", parse_mode="HTML"))
 
+    # 3. Resolve kills
     for source, target_id in kills:
         target = room.players[target_id]
         if not target.alive:
@@ -727,6 +736,7 @@ def resolve_day(room: GameRoom):
         return
 
     top_target, top_votes = max(tally.items(), key=lambda x: x[1])
+    # Check tie
     if list(tally.values()).count(top_votes) > 1:
         room.match_log.append(f"День {room.day_num}: Ничья на голосовании.")
         return
